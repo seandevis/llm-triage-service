@@ -106,3 +106,38 @@ def test_an_unknown_fallback_provider_is_rejected_at_startup(monkeypatch):
         config_module.get_settings()
     monkeypatch.delenv("FALLBACK_PROVIDER")
     config_module.reset_settings()
+
+
+async def test_a_consumer_that_stops_early_gives_everything_back(make_service, env):
+    """Stop reading after the first event and close the generator, the way the
+    route does: the reservation and the concurrency permit must come back."""
+    env(FAULT_RATE="0.0", TEMPERATURE="0.7", SPEND_CEILING_USD="1.0")
+    service = make_service()
+
+    async with contextlib.aclosing(service.triage_stream(SAMPLE_TEXT)) as events:
+        async for _ in events:
+            break  # the client hung up after "start"
+
+    ledger = service.limits.ledger
+    assert ledger.committed_usd == 0, "a reservation is still held after the consumer left"
+    assert service.limits.limiter.in_flight == 0, "a concurrency permit is still held"
+
+
+async def test_a_dropped_stream_is_cleaned_up_even_without_aclosing(make_service, env):
+    """A direct caller that only `break`s still gets cleaned up, once the
+    generator is closed -- which the garbage collector does for it."""
+    import asyncio
+    import gc
+
+    env(FAULT_RATE="0.0", TEMPERATURE="0.7", SPEND_CEILING_USD="1.0")
+    service = make_service()
+
+    events = service.triage_stream(SAMPLE_TEXT)
+    async for _ in events:
+        break
+    del events
+    gc.collect()
+    await asyncio.sleep(0.05)  # the loop runs the finalizer's aclose()
+
+    assert service.limits.ledger.committed_usd == 0
+    assert service.limits.limiter.in_flight == 0

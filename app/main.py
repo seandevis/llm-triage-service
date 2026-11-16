@@ -15,10 +15,12 @@ tells the caller what to do about it:
 from __future__ import annotations
 
 import json
+import contextlib
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.config import Settings, get_settings
 from app.providers.base import PermanentProviderError, TransientProviderError
@@ -239,26 +241,36 @@ async def triage_stream(request: Request, body: TriageRequest):
     except StopAsyncIteration:
         first = None
 
+    async def close_stream() -> None:
+        # A real coroutine function: Starlette runs a plain callable in a thread
+        # and would never await the coroutine that `events.aclose()` returns.
+        await events.aclose()
+
     def _sse(event) -> bytes:
         payload = json.loads(event.model_dump_json(exclude_none=True))
         return f"event: {event.type}\ndata: {json.dumps(payload)}\n\n".encode()
 
     async def body_iter():
-        try:
-            if first is not None:
-                yield _sse(first)
-            async for event in events:
-                yield _sse(event)
-        except Exception as exc:  # a failure after headers went out
-            payload = {"type": "error", "error": str(exc)}
-            yield f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
-        finally:
-            await events.aclose()  # a disconnected client must not keep a reservation
+        # aclosing: whatever ends this loop -- done, error, a client that hangs up,
+        # a cancelled request -- closes the generator, which releases the
+        # reservation and the concurrency permit.
+        async with contextlib.aclosing(events):
+            try:
+                if first is not None:
+                    yield _sse(first)
+                async for event in events:
+                    yield _sse(event)
+            except Exception as exc:  # a failure after headers went out
+                payload = {"type": "error", "error": str(exc)}
+                yield f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
 
     return StreamingResponse(
         body_iter(),
         media_type="text/event-stream",
         headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
+        # Belt and braces: if the response ends without body_iter ever running
+        # (the client left between the 200 and the first byte), still close it.
+        background=BackgroundTask(close_stream),
     )
 
 

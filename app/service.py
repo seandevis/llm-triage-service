@@ -189,6 +189,12 @@ class TriageService:
         usage the provider puts on the `done` event, and a stream that fails or
         is abandoned gives its reservation back.
 
+        Cleanup (releasing the reservation, the permit and the rate slot) runs
+        when the generator is closed. Iterate it to the end, or wrap it in
+        `contextlib.aclosing(...)` so an early `break` or a cancelled consumer
+        closes it at once rather than whenever the garbage collector gets to it.
+        The route does this; a direct caller should too.
+
         The caller is expected to have run `breaker.before_call()` already --
         the route does, so it can answer 503 with a real status code before any
         bytes go out. Once a StreamingResponse has started there is no status
