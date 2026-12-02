@@ -383,11 +383,16 @@ Things the repo does not do, on purpose or not yet. They are listed so nobody
 mistakes them for something they broke, and each makes a good paragraph in
 `REPORT.md`.
 
-- **Streams bypass the spend ceiling.** `triage_stream` takes a permit and a
-  rate slot but never reserves or settles against the `SpendLedger`, so
-  `/triage/stream` can spend without limit, and no test notices. Closing it
-  needs the stream to report the tokens it used, which `Provider.stream` and
-  `StreamEvent` do not carry today: a contract change, not a one-line fix.
+- **Streams do not fall back.** `FALLBACK_PROVIDER` covers `/triage`. A stream has
+  already started delivering bytes by the time it fails, so switching vendor
+  mid-response would replay a different answer; `/triage/stream` keeps its single
+  provider and reports the failure as an `error` event. Streams *are* inside the
+  spend ceiling (homework 3): reserved before the first byte, settled from the
+  token usage on the `done` event, released if the stream fails or is abandoned.
+- **A failed or truncated stream is not charged.** The provider bills the tokens it
+  produced before the cut, but the stream reports usage only when it completes, so
+  that partial cost is never booked. The ledger under-counts by at most one failed
+  stream's output.
 - **Divergence 5 is not tested.** The mock answers both `/v1/chat/completions`
   and `/chat/completions`, so an OpenAI adapter that gets the `/v1` wrong still
   passes every test. Against the real API it would fail with a bare 404.

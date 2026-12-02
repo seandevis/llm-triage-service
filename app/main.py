@@ -15,10 +15,12 @@ tells the caller what to do about it:
 from __future__ import annotations
 
 import json
+import contextlib
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.config import Settings, get_settings
 from app.providers.base import PermanentProviderError, TransientProviderError
@@ -126,6 +128,15 @@ async def limits(request: Request) -> dict:
         "max_retries": service.policy.max_retries,
         "breaker_state": service.breaker.state,
         "breaker_consecutive_failures": service.breaker.consecutive_failures,
+        "fallback": (
+            None
+            if service.fallback is None
+            else {
+                "provider": service.settings.fallback_provider,
+                "breaker_state": service.fallback_breaker.state,
+                "answers": service.fallback_answers,
+            }
+        ),
     }
 
 
@@ -219,19 +230,47 @@ async def triage_stream(request: Request, body: TriageRequest):
             headers={"retry-after": str(int(max(1, exc.retry_after)))},
         )
 
+    events = service.triage_stream(body.text)
+    # Pull the first event now. The spend ceiling is checked before it, so a
+    # refusal can still be a real 402; once a StreamingResponse has started
+    # there is no status code left to change.
+    try:
+        first = await events.__anext__()
+    except SpendCeilingExceeded as exc:
+        return _error(402, "spend_ceiling_exceeded", str(exc))
+    except StopAsyncIteration:
+        first = None
+
+    async def close_stream() -> None:
+        # A real coroutine function: Starlette runs a plain callable in a thread
+        # and would never await the coroutine that `events.aclose()` returns.
+        await events.aclose()
+
+    def _sse(event) -> bytes:
+        payload = json.loads(event.model_dump_json(exclude_none=True))
+        return f"event: {event.type}\ndata: {json.dumps(payload)}\n\n".encode()
+
     async def body_iter():
-        try:
-            async for event in service.triage_stream(body.text):
-                payload = json.loads(event.model_dump_json(exclude_none=True))
-                yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n".encode()
-        except Exception as exc:  # a failure after headers went out
-            payload = {"type": "error", "error": str(exc)}
-            yield f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
+        # aclosing: whatever ends this loop -- done, error, a client that hangs up,
+        # a cancelled request -- closes the generator, which releases the
+        # reservation and the concurrency permit.
+        async with contextlib.aclosing(events):
+            try:
+                if first is not None:
+                    yield _sse(first)
+                async for event in events:
+                    yield _sse(event)
+            except Exception as exc:  # a failure after headers went out
+                payload = {"type": "error", "error": str(exc)}
+                yield f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
 
     return StreamingResponse(
         body_iter(),
         media_type="text/event-stream",
         headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
+        # Belt and braces: if the response ends without body_iter ever running
+        # (the client left between the 200 and the first byte), still close it.
+        background=BackgroundTask(close_stream),
     )
 
 
