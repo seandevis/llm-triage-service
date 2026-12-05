@@ -33,7 +33,7 @@ from app.providers.base import Provider
 from app.reliability.breaker import CircuitBreaker, CircuitOpenError
 from app.reliability.idempotency import IdempotencyStore, build_redis, make_key
 from app.reliability.limits import Limits, SpendCeilingExceeded
-from app.reliability.retry import RetryPolicy, with_retry
+from app.reliability.retry import RetryExhaustedError, RetryPolicy, with_retry
 from app.schema import StreamEvent, TriageResult
 
 
@@ -57,6 +57,14 @@ def build_provider(settings: Settings) -> Provider:
     return AnthropicProvider(settings)
 
 
+def build_fallback_provider(settings: Settings) -> Provider | None:
+    if settings.fallback == "openai":
+        from app.providers.openai_p import OpenAIProvider
+
+        return OpenAIProvider(settings)
+    return None
+
+
 class TriageService:
     """Holds the provider and the reliability layers for the process."""
 
@@ -64,6 +72,7 @@ class TriageService:
         self,
         *,
         provider: Provider | None = None,
+        fallback: Provider | None = None,
         settings: Settings | None = None,
         store: IdempotencyStore | None = None,
         limits: Limits | None = None,
@@ -71,9 +80,11 @@ class TriageService:
     ) -> None:
         self.settings = settings or get_settings()
         self.provider = provider or build_provider(self.settings)
+        self.fallback = fallback or build_fallback_provider(self.settings)
         self.store = store or IdempotencyStore(build_redis(self.settings))
         self.limits = limits or Limits.from_settings(self.settings)
         self.breaker = breaker or CircuitBreaker(name="anthropic")
+        self.fallback_breaker = CircuitBreaker(name="fallback")
         self.policy = RetryPolicy(max_retries=self.settings.max_retries)
         # Salts the cache key with the settings that change the answer, so a
         # run at a different temperature or model does not serve the previous
@@ -96,7 +107,7 @@ class TriageService:
     async def _attempt_with_limits(self, text: str, idem_key: str | None) -> TriageResult:
         """One logical request: budget, breaker+retry, semaphore, upstream."""
 
-        async def one_attempt() -> TriageResult:
+        async def one_attempt(provider: Provider) -> TriageResult:
             # Reserve worst-case budget BEFORE the call. Raises rather than
             # reporting an overrun after the fact.
             reserved = await self.limits.ledger.reserve()
@@ -104,7 +115,7 @@ class TriageService:
             try:
                 async with self.limits.limiter():
                     await self._rate_slot()
-                    result, in_tok, out_tok = await self.provider.extract_with_usage(
+                    result, in_tok, out_tok = await provider.extract_with_usage(
                         text, idem_key=idem_key
                     )
                 await self.limits.ledger.settle(reserved, in_tok, out_tok)
@@ -114,7 +125,17 @@ class TriageService:
                 if not settled:
                     await self.limits.ledger.release(reserved)
 
-        return await with_retry(one_attempt, policy=self.policy, breaker=self.breaker)
+        try:
+            return await with_retry(
+                lambda: one_attempt(self.provider), policy=self.policy, breaker=self.breaker
+            )
+        except (RetryExhaustedError, CircuitOpenError):
+            if self.fallback is None:
+                raise
+
+        return await with_retry(
+            lambda: one_attempt(self.fallback), policy=self.policy, breaker=self.fallback_breaker
+        )
 
     # --- streaming --------------------------------------------------------
 
@@ -126,22 +147,34 @@ class TriageService:
         different answer mid-response. A truncated stream surfaces as an
         `error` event, which is what `test_stream.py` asserts.
 
-        Not charged against the spend ceiling: the stream does not report its
-        token usage, so there is nothing to reserve or settle. A known gap, not
-        an oversight -- README's "Known gaps" says what closing it would take.
-
         The caller is expected to have run `breaker.before_call()` already --
         the route does, so it can answer 503 with a real status code before any
         bytes go out. Once a StreamingResponse has started there is no status
         code left to change.
         """
-        async with self.limits.limiter():
-            await self._rate_slot()
-            upstream_failed = False
-            async for event in self.provider.stream(text):
-                if event.type == "error" and event.transient is not False:
-                    upstream_failed = True
-                yield event
+        upstream_failed = False
+        reserved = await self.limits.ledger.reserve()
+        settled = False
+        try:
+            async with self.limits.limiter():
+                await self._rate_slot()
+                async for event in self.provider.stream(text):
+                    if event.type == "error" and event.transient is not False:
+                        upstream_failed = True
+                    if (
+                        event.type == "done"
+                        and event.input_tokens is not None
+                        and event.output_tokens is not None
+                    ):
+                        await self.limits.ledger.settle(
+                            reserved, event.input_tokens, event.output_tokens
+                        )
+                        settled = True
+                    yield event
+        finally:
+            if not settled:
+                await self.limits.ledger.release(reserved)
+
         # A permanent error still counts as success here: upstream answered,
         # and it was the request that could not be served. Only a transient
         # error is evidence that upstream is sick.
@@ -155,4 +188,8 @@ class TriageService:
             await self.limits.rate.acquire()
 
     async def aclose(self) -> None:
-        await self.provider.aclose()
+        try:
+            await self.provider.aclose()
+        finally:
+            if self.fallback is not None:
+                await self.fallback.aclose()
