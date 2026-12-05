@@ -3,11 +3,13 @@ changing it changes the goalposts."""
 
 from __future__ import annotations
 
-from typing import AsyncIterator, Literal, Protocol
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
 Severity = Literal["trivial", "low", "medium", "high", "critical"]
+Component = Literal["auth", "payments", "database", "api", "ui", "search", "notifications", "storage", "unknown"]
+COMPONENTS: tuple[Component, ...] = get_args(Component)
 
 
 class TriageResult(BaseModel):
@@ -17,7 +19,7 @@ class TriageResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     severity: Severity
-    component: str
+    component: Component
     duplicate_of: str | None = None
     steps: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0.0, le=1.0)
@@ -47,7 +49,6 @@ class StreamEvent(BaseModel):
 
 
 class TriageRequest(BaseModel):
-
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1)
