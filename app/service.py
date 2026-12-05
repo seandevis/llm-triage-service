@@ -147,22 +147,34 @@ class TriageService:
         different answer mid-response. A truncated stream surfaces as an
         `error` event, which is what `test_stream.py` asserts.
 
-        Not charged against the spend ceiling: the stream does not report its
-        token usage, so there is nothing to reserve or settle. A known gap, not
-        an oversight -- README's "Known gaps" says what closing it would take.
-
         The caller is expected to have run `breaker.before_call()` already --
         the route does, so it can answer 503 with a real status code before any
         bytes go out. Once a StreamingResponse has started there is no status
         code left to change.
         """
-        async with self.limits.limiter():
-            await self._rate_slot()
-            upstream_failed = False
-            async for event in self.provider.stream(text):
-                if event.type == "error" and event.transient is not False:
-                    upstream_failed = True
-                yield event
+        upstream_failed = False
+        reserved = await self.limits.ledger.reserve()
+        settled = False
+        try:
+            async with self.limits.limiter():
+                await self._rate_slot()
+                async for event in self.provider.stream(text):
+                    if event.type == "error" and event.transient is not False:
+                        upstream_failed = True
+                    if (
+                        event.type == "done"
+                        and event.input_tokens is not None
+                        and event.output_tokens is not None
+                    ):
+                        await self.limits.ledger.settle(
+                            reserved, event.input_tokens, event.output_tokens
+                        )
+                        settled = True
+                    yield event
+        finally:
+            if not settled:
+                await self.limits.ledger.release(reserved)
+
         # A permanent error still counts as success here: upstream answered,
         # and it was the request that could not be served. Only a transient
         # error is evidence that upstream is sick.

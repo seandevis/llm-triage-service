@@ -46,6 +46,8 @@ class StreamEvent(BaseModel):
     # read as transient, so an adapter that forgets to say keeps the old,
     # cautious behaviour rather than silently disabling the breaker.
     transient: bool | None = None
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
 
 
 class TriageRequest(BaseModel):

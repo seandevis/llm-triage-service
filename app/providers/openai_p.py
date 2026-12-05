@@ -239,4 +239,12 @@ class OpenAIProvider:
         except Exception as exc:
             yield StreamEvent(type="error", error=str(exc), transient=False)
             return
-        yield StreamEvent(type="done", result=result)
+        if final.usage is None:
+            yield StreamEvent(type="error", error="provider omitted stream token usage")
+            return
+        yield StreamEvent(
+            type="done",
+            result=result,
+            input_tokens=final.usage.prompt_tokens,
+            output_tokens=final.usage.completion_tokens,
+        )
