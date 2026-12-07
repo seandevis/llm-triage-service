@@ -100,8 +100,13 @@ class SpendLedger:
             self._reserved_usd += amount
             return amount
 
-    async def settle(self, reserved: float, input_tokens: int, output_tokens: int) -> float:
-        actual = cost_usd(input_tokens, output_tokens)
+    async def settle(
+        self, reserved: float, input_tokens: int | None, output_tokens: int | None
+    ) -> float:
+        actual = (
+            reserved if input_tokens is None or output_tokens is None
+            else cost_usd(input_tokens, output_tokens)
+        )
         async with self._lock:
             self._reserved_usd = max(0.0, self._reserved_usd - reserved)
             self._settled_usd += actual

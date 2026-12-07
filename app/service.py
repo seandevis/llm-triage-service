@@ -61,7 +61,9 @@ def build_fallback_provider(settings: Settings) -> Provider | None:
     if settings.fallback == "openai":
         from app.providers.openai_p import OpenAIProvider
 
-        return OpenAIProvider(settings)
+        return OpenAIProvider(
+            settings, model=settings.fallback_model, base_url=settings.fallback_base_url
+        )
     return None
 
 
@@ -161,11 +163,7 @@ class TriageService:
                 async for event in self.provider.stream(text):
                     if event.type == "error" and event.transient is not False:
                         upstream_failed = True
-                    if (
-                        event.type == "done"
-                        and event.input_tokens is not None
-                        and event.output_tokens is not None
-                    ):
+                    if event.type == "done":
                         await self.limits.ledger.settle(
                             reserved, event.input_tokens, event.output_tokens
                         )

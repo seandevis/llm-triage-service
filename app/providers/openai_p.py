@@ -154,8 +154,17 @@ def _text_of(completion: Any) -> str:
 class OpenAIProvider:
     """Provider implementation driving the real openai SDK."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        model: str | None = None,
+        base_url: str | None = None,
+    ) -> None:
         self.settings = settings or get_settings()
+        self.model = self.settings.model if model is None else model
+        if base_url is None:
+            base_url = self.settings.provider_base_url
         kwargs: dict[str, Any] = {
             "api_key": self.settings.openai_api_key,
             # Divergence 4: this client ships max_retries=2 too. reliability/
@@ -163,8 +172,8 @@ class OpenAIProvider:
             "max_retries": 0,
             "timeout": self.settings.request_timeout_s,
         }
-        if self.settings.provider_base_url:
-            kwargs["base_url"] = self.settings.provider_base_url
+        if base_url:
+            kwargs["base_url"] = base_url
         self.client = openai.AsyncOpenAI(**kwargs)
 
     async def aclose(self) -> None:
@@ -174,7 +183,7 @@ class OpenAIProvider:
         extra_headers = {"idempotency-key": idem_key} if idem_key else None
         try:
             return await self.client.chat.completions.create(
-                model=self.settings.model,
+                model=self.model,
                 max_tokens=self.settings.max_tokens,
                 temperature=self.settings.temperature,
                 messages=[
@@ -209,7 +218,7 @@ class OpenAIProvider:
         yield StreamEvent(type="start")
         try:
             async with self.client.chat.completions.stream(
-                model=self.settings.model,
+                model=self.model,
                 max_tokens=self.settings.max_tokens,
                 temperature=self.settings.temperature,
                 messages=[
@@ -239,12 +248,10 @@ class OpenAIProvider:
         except Exception as exc:
             yield StreamEvent(type="error", error=str(exc), transient=False)
             return
-        if final.usage is None:
-            yield StreamEvent(type="error", error="provider omitted stream token usage")
-            return
+        usage = final.usage
         yield StreamEvent(
             type="done",
             result=result,
-            input_tokens=final.usage.prompt_tokens,
-            output_tokens=final.usage.completion_tokens,
+            input_tokens=usage.prompt_tokens if usage else None,
+            output_tokens=usage.completion_tokens if usage else None,
         )

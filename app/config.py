@@ -26,6 +26,8 @@ REAL_API_HOSTS = ("api.anthropic.com", "api.openai.com")
 # name a Python class, and it does not decide the transport -- PROVIDER_BASE_URL
 # does that, which is how either dialect can be pointed at the local mock.
 PROVIDERS = ("anthropic", "openai")
+FALLBACK_PROVIDERS = ("openai",)
+DEFAULT_MOCK_BASE_URL = "http://localhost:8081"
 
 _TRUE = {"1", "true", "yes", "on"}
 
@@ -80,7 +82,10 @@ class Settings:
     # API. Only an unset variable falls back to the mock, so clearing the value
     # does what the participant plainly meant rather than silently staying local.
     provider_base_url: str = field(
-        default_factory=lambda: os.environ.get("PROVIDER_BASE_URL", "http://localhost:8081")
+        default_factory=lambda: os.environ.get("PROVIDER_BASE_URL", DEFAULT_MOCK_BASE_URL)
+    )
+    fallback_base_url: str = field(
+        default_factory=lambda: os.environ.get("FALLBACK_BASE_URL", DEFAULT_MOCK_BASE_URL)
     )
     # One key per vendor. `api_key` is Anthropic's -- the name predates stage 7,
     # and renaming it would move stage 1's goalposts. Sharing one variable
@@ -89,6 +94,7 @@ class Settings:
     api_key: str = field(default_factory=lambda: _str("ANTHROPIC_API_KEY", "not-a-real-key"))
     openai_api_key: str = field(default_factory=lambda: _str("OPENAI_API_KEY", "not-a-real-key"))
     model: str = field(default_factory=lambda: _str("MODEL", "claude-haiku-4-5"))
+    fallback_model: str = field(default_factory=lambda: _str("FALLBACK_MODEL", "gpt-4o-mini"))
     temperature: float = field(default_factory=lambda: _float("TEMPERATURE", 0.0))
     max_tokens: int = field(default_factory=lambda: _int("MAX_TOKENS", 1024))
 
@@ -140,24 +146,37 @@ class Settings:
                 "It names the dialect, not a Python class; PROVIDER_BASE_URL still "
                 "chooses the transport."
             )
+        if self.fallback and self.fallback not in FALLBACK_PROVIDERS:
+            raise ValueError(
+                f"FALLBACK_PROVIDER must be empty or one of {list(FALLBACK_PROVIDERS)}, "
+                f"got {self.fallback!r}"
+            )
         if self.targets_real_api and not self.allow_real_api:
             # A base URL is a legitimate configuration — it is how the mock is
             # reached. What needs confirming is real, billable traffic, so the
             # guard keys on the HOST, not on the mere presence of a base URL.
             where = urlparse(self.provider_base_url).hostname or "the SDK's default host"
+            if self.fallback:
+                fallback_host = urlparse(self.fallback_base_url).hostname or "the SDK's default host"
+                where = f"{where} (primary), {fallback_host} (fallback)"
             raise ValueError(
-                f"PROVIDER_BASE_URL points at {where}, which sends real, "
+                f"The configured endpoints ({where}) include a real API that sends real, "
                 "billable traffic and needs a real API key. Nothing in this "
                 "workshop requires it. Set ALLOW_REAL_API=true to confirm."
             )
 
-
     @property
     def targets_real_api(self) -> bool:
+        return self._targets_real_api(self.provider_base_url) or (
+            bool(self.fallback) and self._targets_real_api(self.fallback_base_url)
+        )
+
+    @staticmethod
+    def _targets_real_api(base_url: str) -> bool:
         """An empty base URL means the SDK default, which is the real API."""
-        if not self.provider_base_url:
+        if not base_url:
             return True  # no base URL -> SDK default -> the real API
-        host = urlparse(self.provider_base_url).hostname or ""
+        host = urlparse(base_url).hostname or ""
         return any(host == real or host.endswith(f".{real}") for real in REAL_API_HOSTS)
 
 
