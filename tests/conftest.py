@@ -180,7 +180,7 @@ def make_service(mock_server: MockServer):
             settings=settings,
             # build_provider rather than a hard-coded class, so PROVIDER selects
             # the dialect here exactly as it does in the running service.
-            provider=overrides.pop("provider", None) or build_provider(settings),
+            provider=overrides.pop("provider", None) or build_provider(settings.provider),
             limits=overrides.pop("limits", None) or Limits.from_settings(settings),
             **overrides,
         )

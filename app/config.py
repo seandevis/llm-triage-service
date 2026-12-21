@@ -78,9 +78,7 @@ class Settings:
     # Set-but-empty means "no base URL" -> the SDK's own default -> the real
     # API. Only an unset variable falls back to the mock, so clearing the value
     # does what the participant plainly meant rather than silently staying local.
-    provider_base_url: str = field(
-        default_factory=lambda: os.environ.get("PROVIDER_BASE_URL", "http://localhost:8081")
-    )
+    provider_base_url: str = field(default_factory=lambda: os.environ.get("PROVIDER_BASE_URL", "http://localhost:8081"))
     # One key per vendor. `api_key` is Anthropic's -- the name predates stage 7,
     # and renaming it would move stage 1's goalposts. Sharing one variable
     # between dialects would send an Anthropic key to OpenAI the moment
@@ -88,15 +86,20 @@ class Settings:
     api_key: str = field(default_factory=lambda: _str("ANTHROPIC_API_KEY", "not-a-real-key"))
     openai_api_key: str = field(default_factory=lambda: _str("OPENAI_API_KEY", "not-a-real-key"))
     model: str = field(default_factory=lambda: _str("MODEL", "claude-haiku-4-5"))
+    openapi_model: str = field(default_factory=lambda: _str("OPENAPI_MODEL", "gpt-4"))
     temperature: float = field(default_factory=lambda: _float("TEMPERATURE", 0.0))
     max_tokens: int = field(default_factory=lambda: _int("MAX_TOKENS", 1024))
+
+    # --- fallback provider ---------------------------------------------------------
+    fallback_provider: str | None = field(default_factory=lambda: _str("FALLBACK_PROVIDER", ""))
+    fallback_provider_base_url: str = field(
+        default_factory=lambda: os.environ.get("FALLBACK_PROVIDER_BASE_URL", "http://localhost:8081")
+    )
 
     # --- reliability ------------------------------------------------------
     max_retries: int = field(default_factory=lambda: _int("MAX_RETRIES", 3))
     request_timeout_s: float = field(default_factory=lambda: _float("REQUEST_TIMEOUT_S", 8.0))
-    first_token_timeout_s: float = field(
-        default_factory=lambda: _float("FIRST_TOKEN_TIMEOUT_S", 1.5)
-    )
+    first_token_timeout_s: float = field(default_factory=lambda: _float("FIRST_TOKEN_TIMEOUT_S", 1.5))
     max_concurrency: int = field(default_factory=lambda: _int("MAX_CONCURRENCY", 4))
     spend_ceiling_usd: float = field(default_factory=lambda: _float("SPEND_CEILING_USD", 1.0))
     # At most RATE_LIMIT_REQUESTS upstream calls in any RATE_LIMIT_WINDOW_S.
@@ -126,9 +129,7 @@ class Settings:
         if self.max_concurrency < 1:
             raise ValueError(f"MAX_CONCURRENCY must be >= 1, got {self.max_concurrency}")
         if self.rate_limit_requests < 0:
-            raise ValueError(
-                f"RATE_LIMIT_REQUESTS must be >= 0 (0 disables it), got {self.rate_limit_requests}"
-            )
+            raise ValueError(f"RATE_LIMIT_REQUESTS must be >= 0 (0 disables it), got {self.rate_limit_requests}")
         if self.rate_limit_window_s <= 0:
             raise ValueError(f"RATE_LIMIT_WINDOW_S must be > 0, got {self.rate_limit_window_s}")
         if self.max_retries < 0:
@@ -139,6 +140,13 @@ class Settings:
                 "It names the dialect, not a Python class; PROVIDER_BASE_URL still "
                 "chooses the transport."
             )
+        if self.fallback_provider:
+            if self.fallback_provider not in PROVIDERS:
+                raise ValueError(
+                    f"FALLBACK_PROVIDER must be one of {sorted(PROVIDERS)}, got {self.fallback_provider!r}"
+                )
+            elif self.fallback_provider == self.provider:
+                raise ValueError("FALLBACK_PROVIDER cannot be the same as PROVIDER")
         if self.targets_real_api and not self.allow_real_api:
             # A base URL is a legitimate configuration — it is how the mock is
             # reached. What needs confirming is real, billable traffic, so the
@@ -149,7 +157,6 @@ class Settings:
                 "billable traffic and needs a real API key. Nothing in this "
                 "workshop requires it. Set ALLOW_REAL_API=true to confirm."
             )
-
 
     @property
     def targets_real_api(self) -> bool:
