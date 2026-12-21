@@ -49,13 +49,7 @@ from app.config import Settings, get_settings
 from app.providers.base import PermanentProviderError, TransientProviderError
 from app.schema import StreamEvent, TriageResult, triage_result_json_schema
 
-SYSTEM_PROMPT = (
-    "You are a bug triage assistant. Read the report and return a single JSON "
-    "object matching the provided schema. Judge severity by user impact, name "
-    "the one component most likely at fault, and give the repro steps you can "
-    "actually see in the text. Set confidence to how sure you are; a vague or "
-    "noisy report should score low. Return the JSON object and nothing else."
-)
+from app.vocabulary import SYSTEM_PROMPT
 
 
 def _response_format() -> dict[str, Any]:

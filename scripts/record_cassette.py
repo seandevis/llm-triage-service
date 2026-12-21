@@ -26,17 +26,11 @@ sys.path.insert(0, str(REPO))
 import httpx
 
 from app.schema import TriageResult, triage_result_json_schema
+from app.vocabulary import SYSTEM_PROMPT
 
 SAMPLES_DIR = REPO / "samples"
 DEFAULT_OUT = REPO / "cassettes"
 MODEL = "claude-haiku-4-5"
-SYSTEM_PROMPT = (
-    "You are a bug triage assistant. Read the report and return a single JSON "
-    "object matching the provided schema. Judge severity by user impact, name "
-    "the one component most likely at fault, and give the repro steps you can "
-    "actually see in the text. Set confidence to how sure you are; a vague or "
-    "noisy report should score low. Return the JSON object and nothing else."
-)
 
 
 def output_config() -> dict:
