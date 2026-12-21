@@ -239,4 +239,9 @@ class OpenAIProvider:
         except Exception as exc:
             yield StreamEvent(type="error", error=str(exc), transient=False)
             return
-        yield StreamEvent(type="done", result=result)
+        yield StreamEvent(
+            type="done",
+            result=result,
+            input_tokens=final.usage.prompt_tokens,
+            output_tokens=final.usage.completion_tokens,
+        )

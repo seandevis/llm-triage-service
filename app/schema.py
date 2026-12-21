@@ -3,11 +3,25 @@ changing it changes the goalposts."""
 
 from __future__ import annotations
 
-from typing import AsyncIterator, Literal, Protocol
+from typing import AsyncIterator, Literal, Protocol, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
 Severity = Literal["trivial", "low", "medium", "high", "critical"]
+
+Component = Literal[
+    "auth",
+    "payments",
+    "database",
+    "api",
+    "ui",
+    "search",
+    "notifications",
+    "storage",
+    "unknown",
+]
+
+COMPONENTS = get_args(Component)
 
 
 class TriageResult(BaseModel):
@@ -17,7 +31,7 @@ class TriageResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     severity: Severity
-    component: str
+    component: Component
     duplicate_of: str | None = None
     steps: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0.0, le=1.0)
@@ -44,6 +58,8 @@ class StreamEvent(BaseModel):
     # read as transient, so an adapter that forgets to say keeps the old,
     # cautious behaviour rather than silently disabling the breaker.
     transient: bool | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 class TriageRequest(BaseModel):
