@@ -47,7 +47,7 @@ import pydantic
 
 from app.config import Settings, get_settings
 from app.providers.base import PermanentProviderError, TransientProviderError
-from app.schema import StreamEvent, TriageResult, triage_result_json_schema
+from app.schema import StreamEvent, StreamUsage, TriageResult, triage_result_json_schema
 
 SYSTEM_PROMPT = (
     "You are a bug triage assistant. Read the report and return a single JSON "
@@ -234,9 +234,19 @@ class OpenAIProvider:
             )
             return
 
+        # include_usage puts the totals on the final chunk. Absent usage stays
+        # None -- the service charges the worst case rather than reading zero.
+        usage = (
+            StreamUsage(
+                input_tokens=final.usage.prompt_tokens,
+                output_tokens=final.usage.completion_tokens,
+            )
+            if final.usage is not None
+            else None
+        )
         try:
             result = _parse(_text_of(final))
         except Exception as exc:
-            yield StreamEvent(type="error", error=str(exc), transient=False)
+            yield StreamEvent(type="error", error=str(exc), transient=False, usage=usage)
             return
-        yield StreamEvent(type="done", result=result)
+        yield StreamEvent(type="done", result=result, usage=usage)
