@@ -22,18 +22,22 @@ The order is the lesson. From outside in:
   * Rate limit inside the semaphore, immediately before the call. Every
     attempt takes a slot, retries included, because the provider counts
     every request it receives.
+
+  * Both providers share the cache and limits. Each has its own breaker.
 """
 
 from __future__ import annotations
 
-from typing import Any, AsyncIterator
+import contextlib
+from dataclasses import replace
+from typing import AsyncIterator
 
 from app.config import Settings, get_settings
 from app.providers.base import Provider
 from app.reliability.breaker import CircuitBreaker, CircuitOpenError
 from app.reliability.idempotency import IdempotencyStore, build_redis, make_key
 from app.reliability.limits import Limits, SpendCeilingExceeded
-from app.reliability.retry import RetryPolicy, with_retry
+from app.reliability.retry import RetryExhaustedError, RetryPolicy, with_retry
 from app.schema import StreamEvent, TriageResult
 
 
@@ -57,6 +61,22 @@ def build_provider(settings: Settings) -> Provider:
     return AnthropicProvider(settings)
 
 
+def build_fallback(settings: Settings) -> Provider | None:
+    if not settings.fallback_provider:
+        return None
+    return build_provider(
+        replace(
+            settings,
+            provider=settings.fallback_provider,
+            model=settings.fallback_model or settings.model,
+        )
+    )
+
+
+# Refusals, invalid output and budget limits must never trigger failover.
+_OUTAGE = (RetryExhaustedError, CircuitOpenError)
+
+
 class TriageService:
     """Holds the provider and the reliability layers for the process."""
 
@@ -68,12 +88,18 @@ class TriageService:
         store: IdempotencyStore | None = None,
         limits: Limits | None = None,
         breaker: CircuitBreaker | None = None,
+        fallback: Provider | None = None,
+        fallback_breaker: CircuitBreaker | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.provider = provider or build_provider(self.settings)
+        self.fallback = fallback if fallback is not None else build_fallback(self.settings)
         self.store = store or IdempotencyStore(build_redis(self.settings))
         self.limits = limits or Limits.from_settings(self.settings)
-        self.breaker = breaker or CircuitBreaker(name="anthropic")
+        self.breaker = breaker or CircuitBreaker(name=self.settings.provider)
+        self.fallback_breaker = fallback_breaker or CircuitBreaker(
+            name=f"fallback:{self.settings.fallback_provider or 'injected'}"
+        )
         self.policy = RetryPolicy(max_retries=self.settings.max_retries)
         # Salts the cache key with the settings that change the answer, so a
         # run at a different temperature or model does not serve the previous
@@ -94,8 +120,20 @@ class TriageService:
         )
 
     async def _attempt_with_limits(self, text: str, idem_key: str | None) -> TriageResult:
-        """One logical request: budget, breaker+retry, semaphore, upstream."""
+        try:
+            return await self._attempt_on(self.provider, self.breaker, text, idem_key)
+        except _OUTAGE:
+            if self.fallback is None:
+                raise
+        return await self._attempt_on(self.fallback, self.fallback_breaker, text, idem_key)
 
+    async def _attempt_on(
+        self,
+        provider: Provider,
+        breaker: CircuitBreaker,
+        text: str,
+        idem_key: str | None,
+    ) -> TriageResult:
         async def one_attempt() -> TriageResult:
             # Reserve worst-case budget BEFORE the call. Raises rather than
             # reporting an overrun after the fact.
@@ -104,7 +142,7 @@ class TriageService:
             try:
                 async with self.limits.limiter():
                     await self._rate_slot()
-                    result, in_tok, out_tok = await self.provider.extract_with_usage(
+                    result, in_tok, out_tok = await provider.extract_with_usage(
                         text, idem_key=idem_key
                     )
                 await self.limits.ledger.settle(reserved, in_tok, out_tok)
@@ -114,34 +152,46 @@ class TriageService:
                 if not settled:
                     await self.limits.ledger.release(reserved)
 
-        return await with_retry(one_attempt, policy=self.policy, breaker=self.breaker)
+        return await with_retry(one_attempt, policy=self.policy, breaker=breaker)
 
     # --- streaming --------------------------------------------------------
 
     async def triage_stream(self, text: str) -> AsyncIterator[StreamEvent]:
-        """Stream a triage result.
+        """Reserve before the first event and settle before yielding the result.
 
-        No retry and no cache on this path: a stream has already started
-        delivering bytes to the caller, so a transparent retry would replay a
-        different answer mid-response. A truncated stream surfaces as an
-        `error` event, which is what `test_stream.py` asserts.
-
-        Not charged against the spend ceiling: the stream does not report its
-        token usage, so there is nothing to reserve or settle. A known gap, not
-        an oversight -- README's "Known gaps" says what closing it would take.
-
-        The caller is expected to have run `breaker.before_call()` already --
-        the route does, so it can answer 503 with a real status code before any
-        bytes go out. Once a StreamingResponse has started there is no status
-        code left to change.
+        Switching providers mid-stream could mix two responses. A completed
+        stream without usage costs the full reservation. On disconnect we
+        release the reservation even though the provider may still bill us.
         """
-        async with self.limits.limiter():
-            await self._rate_slot()
-            upstream_failed = False
-            async for event in self.provider.stream(text):
-                if event.type == "error" and event.transient is not False:
-                    upstream_failed = True
-                yield event
+        ledger = self.limits.ledger
+        reserved = await ledger.reserve()
+        settled = False
+        upstream_failed = False
+        try:
+            async with self.limits.limiter():
+                await self._rate_slot()
+                # Close the upstream stream immediately if the client disconnects.
+                async with contextlib.aclosing(self.provider.stream(text)) as events:
+                    async for event in events:
+                        if event.type == "error" and event.transient is not False:
+                            upstream_failed = True
+                        if not settled and (
+                            event.type == "done"
+                            or (event.type == "error" and event.usage is not None)
+                        ):
+                            if event.usage is not None:
+                                await ledger.settle(
+                                    reserved, event.usage.input_tokens, event.usage.output_tokens
+                                )
+                            else:
+                                await ledger.settle(
+                                    reserved, ledger.estimated_input_tokens, ledger.max_tokens
+                                )
+                            settled = True
+                        yield event
+        finally:
+            if not settled:
+                await ledger.release(reserved)
         # A permanent error still counts as success here: upstream answered,
         # and it was the request that could not be served. Only a transient
         # error is evidence that upstream is sick.
@@ -155,4 +205,9 @@ class TriageService:
             await self.limits.rate.acquire()
 
     async def aclose(self) -> None:
-        await self.provider.aclose()
+        # The fallback's client must close even if the primary's close fails.
+        try:
+            await self.provider.aclose()
+        finally:
+            if self.fallback is not None:
+                await self.fallback.aclose()

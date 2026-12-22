@@ -25,7 +25,7 @@ from app.providers.base import (
     PermanentProviderError,
     TransientProviderError,
 )
-from app.schema import StreamEvent, TriageResult, triage_result_json_schema
+from app.schema import StreamEvent, StreamUsage, TriageResult, triage_result_json_schema
 
 SYSTEM_PROMPT = (
     "You are a bug triage assistant. Read the report and return a single JSON "
@@ -229,11 +229,16 @@ class AnthropicProvider:
             )
             return
 
+        # The final message carries the stream's total usage. A completed stream
+        # was billed whether or not its output validates, so both ends carry it.
+        usage = StreamUsage(
+            input_tokens=final.usage.input_tokens, output_tokens=final.usage.output_tokens
+        )
         try:
             result = _parse(_text_of(final))
         except Exception as exc:
             # The stream completed; what came back cannot be used and would not
             # change on a retry -- refusal, max_tokens, invalid output.
-            yield StreamEvent(type="error", error=str(exc), transient=False)
+            yield StreamEvent(type="error", error=str(exc), transient=False, usage=usage)
             return
-        yield StreamEvent(type="done", result=result)
+        yield StreamEvent(type="done", result=result, usage=usage)

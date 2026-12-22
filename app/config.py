@@ -88,6 +88,12 @@ class Settings:
     api_key: str = field(default_factory=lambda: _str("ANTHROPIC_API_KEY", "not-a-real-key"))
     openai_api_key: str = field(default_factory=lambda: _str("OPENAI_API_KEY", "not-a-real-key"))
     model: str = field(default_factory=lambda: _str("MODEL", "claude-haiku-4-5"))
+    # The local mock serves both providers at the same base URL.
+    fallback_provider: str = field(
+        default_factory=lambda: os.environ.get("FALLBACK_PROVIDER", "").strip()
+    )
+    # An empty model reuses MODEL.
+    fallback_model: str = field(default_factory=lambda: _str("FALLBACK_MODEL", ""))
     temperature: float = field(default_factory=lambda: _float("TEMPERATURE", 0.0))
     max_tokens: int = field(default_factory=lambda: _int("MAX_TOKENS", 1024))
 
@@ -138,6 +144,11 @@ class Settings:
                 f"PROVIDER must be one of {sorted(PROVIDERS)}, got {self.provider!r}. "
                 "It names the dialect, not a Python class; PROVIDER_BASE_URL still "
                 "chooses the transport."
+            )
+        if self.fallback_provider and self.fallback_provider not in PROVIDERS:
+            raise ValueError(
+                f"FALLBACK_PROVIDER must be empty or one of {sorted(PROVIDERS)}, "
+                f"got {self.fallback_provider!r}"
             )
         if self.targets_real_api and not self.allow_real_api:
             # A base URL is a legitimate configuration — it is how the mock is
