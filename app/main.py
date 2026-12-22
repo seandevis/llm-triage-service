@@ -219,14 +219,30 @@ async def triage_stream(request: Request, body: TriageRequest):
             headers={"retry-after": str(int(max(1, exc.retry_after)))},
         )
 
+    # Pull the first event before committing to a 200: the spend ceiling is
+    # checked on it, and that refusal deserves a real 402, not an SSE event.
+    stream = service.triage_stream(body.text)
+    try:
+        first = await anext(stream)
+    except SpendCeilingExceeded as exc:
+        return _error(402, "spend_ceiling_exceeded", str(exc))
+
+    def _sse(event) -> bytes:
+        payload = json.loads(event.model_dump_json(exclude_none=True))
+        return f"event: {event.type}\ndata: {json.dumps(payload)}\n\n".encode()
+
     async def body_iter():
         try:
-            async for event in service.triage_stream(body.text):
-                payload = json.loads(event.model_dump_json(exclude_none=True))
-                yield f"event: {event.type}\ndata: {json.dumps(payload)}\n\n".encode()
+            yield _sse(first)
+            async for event in stream:
+                yield _sse(event)
         except Exception as exc:  # a failure after headers went out
             payload = {"type": "error", "error": str(exc)}
             yield f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
+        finally:
+            # A client disconnect lands here: close the service stream so the
+            # reservation is released and the upstream stream closed.
+            await stream.aclose()
 
     return StreamingResponse(
         body_iter(),

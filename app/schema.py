@@ -30,6 +30,15 @@ class TriageResult(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
 
 
+class StreamUsage(BaseModel):
+    """Token usage of one finished stream, as the provider reported it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+
+
 class StreamEvent(BaseModel):
     """One event from a streamed extraction.
 
@@ -51,6 +60,8 @@ class StreamEvent(BaseModel):
     # read as transient, so an adapter that forgets to say keeps the old,
     # cautious behaviour rather than silently disabling the breaker.
     transient: bool | None = None
+    # Keep usage per stream and out of the public SSE payload.
+    usage: StreamUsage | None = Field(default=None, exclude=True)
 
 
 class TriageRequest(BaseModel):

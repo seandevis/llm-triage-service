@@ -28,6 +28,7 @@ The order is the lesson. From outside in:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import replace
 from typing import AsyncIterator
 
@@ -156,29 +157,41 @@ class TriageService:
     # --- streaming --------------------------------------------------------
 
     async def triage_stream(self, text: str) -> AsyncIterator[StreamEvent]:
-        """Stream a triage result.
+        """Reserve before the first event and settle before yielding the result.
 
-        No retry and no cache on this path: a stream has already started
-        delivering bytes to the caller, so a transparent retry would replay a
-        different answer mid-response. A truncated stream surfaces as an
-        `error` event, which is what `test_stream.py` asserts.
-
-        Not charged against the spend ceiling: the stream does not report its
-        token usage, so there is nothing to reserve or settle. A known gap, not
-        an oversight -- README's "Known gaps" says what closing it would take.
-
-        The caller is expected to have run `breaker.before_call()` already --
-        the route does, so it can answer 503 with a real status code before any
-        bytes go out. Once a StreamingResponse has started there is no status
-        code left to change.
+        Switching providers mid-stream could mix two responses. A completed
+        stream without usage costs the full reservation. On disconnect we
+        release the reservation even though the provider may still bill us.
         """
-        async with self.limits.limiter():
-            await self._rate_slot()
-            upstream_failed = False
-            async for event in self.provider.stream(text):
-                if event.type == "error" and event.transient is not False:
-                    upstream_failed = True
-                yield event
+        ledger = self.limits.ledger
+        reserved = await ledger.reserve()
+        settled = False
+        upstream_failed = False
+        try:
+            async with self.limits.limiter():
+                await self._rate_slot()
+                # Close the upstream stream immediately if the client disconnects.
+                async with contextlib.aclosing(self.provider.stream(text)) as events:
+                    async for event in events:
+                        if event.type == "error" and event.transient is not False:
+                            upstream_failed = True
+                        if not settled and (
+                            event.type == "done"
+                            or (event.type == "error" and event.usage is not None)
+                        ):
+                            if event.usage is not None:
+                                await ledger.settle(
+                                    reserved, event.usage.input_tokens, event.usage.output_tokens
+                                )
+                            else:
+                                await ledger.settle(
+                                    reserved, ledger.estimated_input_tokens, ledger.max_tokens
+                                )
+                            settled = True
+                        yield event
+        finally:
+            if not settled:
+                await ledger.release(reserved)
         # A permanent error still counts as success here: upstream answered,
         # and it was the request that could not be served. Only a transient
         # error is evidence that upstream is sick.
